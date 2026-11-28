@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 
 import { resolve, dirname } from "node:path";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { arch, homedir, tmpdir } from "node:os";
+import { arch, homedir, platform, tmpdir } from "node:os";
 import type { NexusMessagingConfig } from "./config.js";
 
 const execFileAsync = promisify(execFile);
@@ -100,6 +100,14 @@ export interface LeaveResult {
   ok: boolean;
 }
 
+export interface DeleteSessionResult {
+  sessionId: string;
+  deleted: boolean;
+  alreadyAbsent: boolean;
+  localStateCleaned: boolean;
+  hint?: string;
+}
+
 export interface StatusResult {
   sessionId: string;
   createdAt: string;
@@ -115,6 +123,7 @@ export interface Runtime {
   pollMembers(sessionId: string): Promise<PollResult>;
   send(sessionId: string, text: string, opts?: { json?: unknown; strict?: boolean }): Promise<SendResult>;
   leave(sessionId: string): Promise<LeaveResult>;
+  deleteSession(sessionId: string): Promise<DeleteSessionResult>;
   status(sessionId: string): Promise<StatusResult>;
   renew(sessionId: string, ttl?: number): Promise<RenewResult>;
 }
@@ -148,7 +157,7 @@ export function classifyError(
   try {
     const parsed = JSON.parse(stdout.trim());
     if (parsed && typeof parsed.error === "string") {
-      const code = (verifiedOnly || command === "renew") && parsed.error === "invalid_session_key" ? "authentication"
+      const code = (verifiedOnly || command === "renew" || command === "delete-session") && parsed.error === "invalid_session_key" ? "authentication"
         : verifiedOnly && parsed.error === "session_not_found" ? "session-unavailable"
         : SERVER_ERROR_CODES[parsed.error];
       if (code) {
@@ -247,8 +256,8 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
   const timeoutMs: number = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   // Resolve bundled jq binary based on architecture.
-  // The plugin ships jq-linux-x64 and jq-linux-arm64 in bin/.
-  // Instead of creating a symlink (fails on read-only mounts), we create
+  // The plugin ships jq-linux-x64 and jq-linux-arm64 in bin/; other platforms
+  // (e.g. macOS) use the system jq. Instead of creating a symlink (fails on read-only mounts), we create
   // a wrapper script at runtime in /tmp that calls the arch-specific binary.
   const pluginDir = resolve(dirname(new URL(import.meta.url).pathname), "..");
   const pluginBinDir = resolve(pluginDir, "bin");
@@ -263,7 +272,8 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
   const jqWrapperPath = resolve(jqWrapperDir, "jq");
   const expectedContent = `#!/bin/sh\nexec "${jqBundled}" "$@"\n`;
 
-  if (existsSync(jqBundled)) {
+  const useBundledJq = platform() === "linux" && existsSync(jqBundled);
+  if (useBundledJq) {
     try {
       // Always write — ensures stale wrappers from older versions are replaced
       let needsWrite = true;
@@ -284,7 +294,8 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
     }
   }
 
-  const extraPath = existsSync(jqWrapperDir) ? jqWrapperDir : "";
+  // Gate on useBundledJq too: a stale wrapper from an older run must not shadow the system jq.
+  const extraPath = useBundledJq && existsSync(jqWrapperDir) ? jqWrapperDir : "";
   const sharedEnv: NodeJS.ProcessEnv = {
     ...process.env,
     NEXUS_URL: config.url,
@@ -341,17 +352,17 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
     sessionId?: string
   ): Promise<string> {
     const binding = sessionId ? strictBinding(sessionId) : { strict: false, server: undefined };
-    if (sessionId && !binding.strict && args[0] === "renew" && /^[a-f0-9]{48}$/i.test(sessionId)) {
+    if (sessionId && !binding.strict && ["renew", "delete-session"].includes(args[0]!) && /^[a-f0-9]{48}$/i.test(sessionId)) {
       const proof = resolve(homedir(), ".config", "messaging", "sessions", sessionId, "key");
       try {
         if (existsSync(proof)) rememberProof(readFileSync(proof, "utf8").trim());
       } catch {
         throw new RuntimeError("authentication",
-          "Could not read the saved renewal credential. Check file permissions. Restore the credential directory from a persistent volume or backup if needed.",
+          `Could not read the saved ${args[0] === "renew" ? "renewal" : "creator"} credential. Check file permissions. Restore the credential directory from a persistent volume or backup if needed.`,
           { sessionId });
       }
     }
-    if (binding.strict && binding.server) {
+    if (binding.strict && binding.server && args[0] !== "delete-session") {
       if (config.sessions.some(s => s.id === sessionId) && normalize(config.url) !== binding.server) {
         throw new RuntimeError("server-binding-mismatch", "Configured destination differs from the original strict server", { sessionId });
       }
@@ -485,6 +496,24 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
         sessionId
       );
       return parseJson<LeaveResult>(raw, sessionId);
+    },
+
+    async deleteSession(sessionId: string): Promise<DeleteSessionResult> {
+      const raw = await execCli(
+        ["delete-session", sessionId, "--yes", "--agent-id", config.agentName, "--url", config.url],
+        sessionId,
+      );
+      let result: Partial<DeleteSessionResult> | undefined;
+      try { result = JSON.parse(raw); } catch { /* A malformed result cannot authorize cleanup. */ }
+      if (result?.sessionId !== sessionId || typeof result.deleted !== "boolean" ||
+          typeof result.alreadyAbsent !== "boolean" || result.deleted === result.alreadyAbsent ||
+          typeof result.localStateCleaned !== "boolean") {
+        throw new RuntimeError("parse-failure", "Unconfirmed session deletion result", { sessionId });
+      }
+      return {
+        sessionId, deleted: result.deleted, alreadyAbsent: result.alreadyAbsent, localStateCleaned: result.localStateCleaned,
+        ...(typeof result.hint === "string" ? { hint: redactCredentials(result.hint, [...knownProofs]) as string } : {}),
+      };
     },
 
     async status(sessionId: string): Promise<StatusResult> {

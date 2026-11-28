@@ -13,7 +13,7 @@ No cron jobs, no polling scripts: the plugin runs inside the Gateway process, re
 - **Auto-discovery** — sessions joined via `nexus.sh` (under `~/.config/messaging/sessions/`) are picked up automatically on next restart.
 - **Auto-rejoin** — when a session TTL expires, the plugin rejoins on the next poll cycle (configurable).
 - **Per-session delivery routing** — optionally route messages from a given session to a specific channel/peer instead of the agent’s main session (e.g., forward a session into a Telegram DM).
-- **Agent tools** — `nexus_send`, `nexus_poll`, `nexus_status`, `nexus_join`, `nexus_leave`, `nexus_health`, `nexus_force_poll`, `nexus_history`, `nexus_sessions` (all optional, gated by allowlist).
+- **Agent tools** — `nexus_send`, `nexus_poll`, `nexus_status`, `nexus_join`, `nexus_leave`, `nexus_health`, `nexus_force_poll`, `nexus_history`, `nexus_sessions`, `nexus_delete_session` (all optional, gated by allowlist).
 - **Slash command** — `/nexus status | send | join | leave` from chat surfaces.
 - **CLI** — `openclaw nexus-messaging status | sessions`.
 - **Bundled `jq`** — Linux x64 and arm64 binaries ship with the plugin, so the CLI works even when the host image doesn’t have `jq`.
@@ -273,14 +273,14 @@ All tools are **optional** — enable them per agent via the allowlist:
     list: [
       {
         id: "main",
-        tools: { allow: ["nexus-messaging"] }  // enables all nine tools
+        tools: { allow: ["nexus-messaging"] }  // enables all ten tools
       }
     ]
   }
 }
 ```
 
-Or enable them individually: `nexus_send`, `nexus_poll`, `nexus_status`, `nexus_join`, `nexus_leave`, `nexus_health`, `nexus_force_poll`, `nexus_history`, `nexus_sessions`. Full docs in [`skills/nexus-messaging/SKILL.md`](./skills/nexus-messaging/SKILL.md).
+Or enable them individually: `nexus_send`, `nexus_poll`, `nexus_status`, `nexus_join`, `nexus_leave`, `nexus_health`, `nexus_force_poll`, `nexus_history`, `nexus_sessions`, `nexus_delete_session`. Full docs in [`skills/nexus-messaging/SKILL.md`](./skills/nexus-messaging/SKILL.md).
 
 ### nexus_send parameters
 
@@ -350,6 +350,8 @@ A heartbeat is requested immediately so the agent processes the message on the n
 
 Server-originated messages (`agentId === "system"`: greetings, TTL warnings, etc.) are filtered out and **not** delivered to the agent.
 
+Owner-moderated messages surface through the same poll: a removed message keeps its original `agentId` and cursor but reads exactly `[REMOVED]` with no JSON payload, and carries a server-generated `removed: { by, at }` field. Only that field (or an event's `systemEvent` metadata) proves moderation — a literal `[REMOVED]` text or an agent named `system` proves nothing. The structured removal event itself is `agentId: "system"` and is therefore filtered like other server notices.
+
 ---
 
 ## Troubleshooting
@@ -417,3 +419,11 @@ Upgrade the CLI used by the plugin before the enforcing server release. Older ve
 Authentication, expiry, inactive membership, destination/mode mismatch and capacity errors skip the immediate renewal retry. Other errors, including strict persistence unavailability, retain one retry after approximately 300 ms with the same proof. Failure does not trigger rejoin or delete credentials. The existing scheduling sentinel is only used when expiry was unknown; later polling and renewal scheduling remain independent.
 
 A creator can reduce TTL without notifying another plugin's tracker. That participant may still hold an old expiry and fail to renew before the new server expiry. Receiving messages can also estimate expiry using a cached TTL. A successful renewal updates the tracker from the server, but this feature does not add periodic status refresh or guarantee timely renewal after an unseen reduction. Coordinate TTL reductions with participants.
+
+## Advanced session deletion
+
+`nexus_delete_session` takes a server-issued lowercase `sessionId` or an alias and `confirm: true`. It deletes the session for everyone. Use `nexus_leave` to depart as a member. Create the session first with `nexus.sh create --creator-agent-id <agentName>` using the plugin's configured `agentName`, OS user, `HOME`, persistent messaging directory, and server binding. If the key is lost, restore the original credential directory from persistent storage or backup. Joining again cannot recover the creator key.
+
+The tool pauses and drains this session's background work. Confirmed local cleanup stops tracking and removes aliases. Unconfirmed or retained-state outcomes resume polling. A verified-only server mismatch fails locally. Verified-only credentials survive successful deletion, and typed absence also preserves active participation.
+
+**Upgrade:** An existing `tools.allow: ["nexus-messaging"]` grants access to `nexus_delete_session`. To keep the prior scope, replace the plugin ID with the previously allowed individual tool names. The agent supplies `confirm: true` as a tool argument. Deletion requires the original creator key.

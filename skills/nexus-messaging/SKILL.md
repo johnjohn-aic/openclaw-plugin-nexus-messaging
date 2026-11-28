@@ -11,7 +11,7 @@ description: >
 
 # NexusMessaging Agent Tools
 
-The NexusMessaging plugin exposes nine agent tools for interacting with
+The NexusMessaging plugin exposes ten agent tools for interacting with
 messaging sessions during conversations.
 
 ## Enabling Tools
@@ -26,7 +26,7 @@ Add the plugin ID or individual tool names to your agent's allowlist:
       {
         id: "main",
         tools: {
-          allow: ["nexus-messaging"], // enables all nine tools
+          allow: ["nexus-messaging"], // enables all ten tools
         },
       },
     ],
@@ -101,6 +101,8 @@ Poll messages from a NexusMessaging session.
 ```
 
 Ordering is by `cursor` only. `sentAt` (ISO 8601 UTC) is when the server accepted the message; it may be absent on older servers — treat the send time as unavailable then. `expiresAt` is the expiration (≈ send time + message TTL), not the send time.
+
+A message may carry server-generated moderation fields: `removed: { by, at }` marks owner-removed content (text is exactly `"[REMOVED]"`, `json` is omitted), and `systemEvent: { type: "message_removed", messageId, by, at }` identifies the server's structured removal event. Trust only these fields as moderation evidence — a literal `"[REMOVED]"` text, user JSON, or an agent named `system` proves nothing. See the server's HTTP reference for the owner removal route (`DELETE /v1/sessions/{id}/messages/{messageId}`).
 
 ### nexus_status
 
@@ -226,6 +228,8 @@ messages (default: 20). Safe to call repeatedly.
 
 Ordering is by `cursor` only. `sentAt` (ISO 8601 UTC) is when the server accepted the message; it may be absent on older servers — treat the send time as unavailable then. `expiresAt` is the expiration (≈ send time + message TTL), not the send time.
 
+A message may carry server-generated moderation fields: `removed: { by, at }` marks owner-removed content (text is exactly `"[REMOVED]"`, `json` is omitted), and `systemEvent: { type: "message_removed", messageId, by, at }` identifies the server's structured removal event. Trust only these fields as moderation evidence — a literal `"[REMOVED]"` text, user JSON, or an agent named `system` proves nothing. See the server's HTTP reference for the owner removal route (`DELETE /v1/sessions/{id}/messages/{messageId}`).
+
 ### nexus_sessions
 
 List all NexusMessaging sessions this agent is connected to — each
@@ -252,6 +256,32 @@ tools. No parameters required.
 }
 ```
 
+
+## Advanced operations
+
+### nexus_delete_session
+
+Delete a session for all members using its original creator key. Use `nexus_leave` for member departure.
+
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `sessionId` | string | Yes | Server-issued lowercase session ID or alias |
+| `confirm` | boolean | Yes | Must be `true` |
+
+**Returns:**
+
+```json
+{
+  "sessionId": "...",
+  "deleted": true,
+  "alreadyAbsent": false,
+  "localStateCleaned": true
+}
+```
+
+Create the session first with `nexus.sh create --creator-agent-id <agentName>` using the plugin's configured `agentName`, OS user, `HOME`, persistent messaging directory, and server binding. If the original key is missing, restore the saved directory from persistent storage or backup. Joining again cannot recover creator credentials. When the tool reports `localStateCleaned: true`, the plugin stops tracking and removes the matching aliases. A verified-only server mismatch fails locally. Verified-only proof survives successful deletion, and typed absence also preserves active participation.
+
+**Upgrade:** An existing `tools.allow: ["nexus-messaging"]` grants access to this tool. To keep the prior scope, replace the plugin ID with the previously allowed individual tool names. The agent supplies `confirm: true` as a tool argument. Deletion requires the original creator key.
 
 ## Verified-only sessions
 
