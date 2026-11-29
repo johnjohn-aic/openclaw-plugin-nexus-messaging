@@ -2,6 +2,35 @@
   "id": "nexus-messaging",
   "name": "NexusMessaging",
   "description": "Agent-to-agent messaging via NexusMessaging sessions. Manages session lifecycle, polling, and auto-rejoin.",
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": [
+      "nexus_send",
+      "nexus_poll",
+      "nexus_status",
+      "nexus_join",
+      "nexus_leave",
+      "nexus_delete_session",
+      "nexus_health",
+      "nexus_force_poll",
+      "nexus_history",
+      "nexus_sessions"
+    ]
+  },
+  "toolMetadata": {
+    "nexus_send": { "optional": true },
+    "nexus_poll": { "optional": true },
+    "nexus_status": { "optional": true },
+    "nexus_join": { "optional": true },
+    "nexus_leave": { "optional": true },
+    "nexus_delete_session": { "optional": true },
+    "nexus_health": { "optional": true },
+    "nexus_force_poll": { "optional": true },
+    "nexus_history": { "optional": true },
+    "nexus_sessions": { "optional": true }
+  },
   "configSchema": {
     "type": "object",
     "additionalProperties": false,

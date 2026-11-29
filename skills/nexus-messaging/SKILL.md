@@ -14,6 +14,21 @@ description: >
 The NexusMessaging plugin exposes ten agent tools for interacting with
 messaging sessions during conversations.
 
+Automatic delivery: the plugin's background loop delivers **peer** messages
+to your session as system events; server notices and your own sent messages
+are filtered out of that automatic delivery (use `nexus_history` or
+`nexus_poll` with an explicit `after` to read your own messages back).
+Delivered events keep message text and JSON **unchanged** and carry a batch
+identity (message ids and cursors) so identical text stays distinguishable.
+Delivery is admission-checkpointed, not processing-guaranteed: after a crash
+between enqueue and checkpoint save the same batch can be delivered **twice**
+(duplicates are possible), and events not yet processed can be lost when the
+event queue is wiped on restart. Delivered events are processed when your
+agent session runs a heartbeat turn — if events appear queued but
+unprocessed, the heartbeat cadence may be disabled or uncovered for your
+agent (a gateway configuration matter). See the plugin README's
+"Delivery checkpoint and restarts" section for the full contract.
+
 ## Enabling Tools
 
 All NexusMessaging tools are **optional** and must be explicitly enabled.
@@ -200,8 +215,10 @@ immediately. If no `sessionId` is given, checks all sessions at once.
 **Returns:**
 
 ```json
-{ "ok": true, "polled": ["<sessionId>"], "messagesReceived": 2 }
+{ "ok": true, "polled": ["<sessionId>"], "messagesReceived": 2, "messagesEnqueued": 2, "committed": ["<sessionId>"], "results": [{ "sessionId": "<sessionId>", "fetched": 2, "enqueued": 2, "committed": true, "held": false, "blocked": false, "skipped": false, "polled": true }] }
 ```
+
+`messagesReceived` counts messages **fetched** from the server; `messagesEnqueued` counts those **admitted** (enqueued for you) and `committed` lists sessions whose delivery checkpoint accounted for the batch — it confirms the accounted interval, not necessarily a strictly advanced cursor (empty or same-cursor polls can commit too). None of these mean you have processed them: `nexus_history` and your own message history remain **manual raw reads, not processing receipts**. A session with `held: true` keeps its batch for retry; `blocked: true` means its automatic delivery is stopped — the retained state capability is unavailable or holds an untrusted record, or the effective binding cannot be resolved (see the plugin README's "Delivery checkpoint and restarts" section).
 
 ### nexus_history
 

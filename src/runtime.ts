@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
+import { resolve, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { arch, homedir, platform, tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import type { NexusMessagingConfig } from "./config.js";
 
 const execFileAsync = promisify(execFile);
@@ -116,16 +117,43 @@ export interface StatusResult {
   agents: Array<{ agentId: string; joinedAt: string }>;
 }
 
+export interface EffectiveBinding {
+  /** Effective server URL including path, normalized (strict-routing-resolved). */
+  server: string;
+  /** Effective local Nexus identity used for this session's CLI calls. */
+  agentId: string;
+}
+
 export interface Runtime {
   isVerified?(sessionId: string): boolean;
+  /** Resolves the effective poll binding (server incl. path + identity) for a session. */
+  resolveEffectiveBinding(sessionId: string): EffectiveBinding;
   join(sessionId: string): Promise<JoinResult>;
-  poll(sessionId: string, after?: string): Promise<PollResult>;
+  /**
+   * Polls a session's messages. `after` is an explicit cursor (read-only for
+   * the CLI's own saved cursor). `pin` — used by the automatic delivery path —
+   * launches the CLI poll with exactly the pinned server and identity (the
+   * tuple the delivery checkpoint was loaded for) instead of letting the CLI
+   * child re-resolve the effective identity from local state, so local state
+   * rewritten mid-flight (a join) can never make the poll route as a
+   * different identity/server than the loaded checkpoint tuple. Strict
+   * routing and proof checks stay fully in force: a strict binding that no
+   * longer matches the pinned server fails closed before the child launches.
+   */
+  poll(sessionId: string, after?: string, pin?: EffectiveBinding): Promise<PollResult>;
   pollMembers(sessionId: string): Promise<PollResult>;
   send(sessionId: string, text: string, opts?: { json?: unknown; strict?: boolean }): Promise<SendResult>;
   leave(sessionId: string): Promise<LeaveResult>;
   deleteSession(sessionId: string): Promise<DeleteSessionResult>;
   status(sessionId: string): Promise<StatusResult>;
   renew(sessionId: string, ttl?: number): Promise<RenewResult>;
+  /**
+   * Disposes this runtime's private resources: waits for in-flight CLI child
+   * processes to settle, then removes only this runtime's own jq wrapper
+   * directory (never another runtime's). Safe to call repeatedly; a later CLI
+   * invocation lazily creates a fresh wrapper.
+   */
+  dispose(): Promise<void>;
 }
 
 // Known server error identifiers (JSON `error` field) → RuntimeError code.
@@ -246,6 +274,13 @@ function ensureLocalSessionState(sessionId: string, agentName: string): void {
   }
 }
 
+// POSIX single-quote escaping: a bundled-jq path containing quotes,
+// whitespace, or other shell-significant characters is exec'd as exactly one
+// argument with no injected shell syntax.
+function shellQuotePosix(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 export function createRuntime(config: NexusMessagingConfig): Runtime {
   if (!existsSync(config.cliPath)) {
     throw new Error(
@@ -258,49 +293,84 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
   // Resolve bundled jq binary based on architecture.
   // The plugin ships jq-linux-x64 and jq-linux-arm64 in bin/; other platforms
   // (e.g. macOS) use the system jq. Instead of creating a symlink (fails on read-only mounts), we create
-  // a wrapper script at runtime in /tmp that calls the arch-specific binary.
-  const pluginDir = resolve(dirname(new URL(import.meta.url).pathname), "..");
+  // a wrapper script at runtime that calls the arch-specific binary.
+  const pluginDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const pluginBinDir = resolve(pluginDir, "bin");
   const jqArch = arch() === "arm64" ? "arm64" : "x64";
   const jqBundled = resolve(pluginBinDir, `jq-linux-${jqArch}`);
 
-  // Create a /tmp wrapper dir with a `jq` script pointing to the right binary.
-  // /tmp is always writable, even when plugin dir is mounted read-only.
-  // IMPORTANT: Always overwrite the wrapper to avoid stale/recursive scripts
-  // from previous plugin versions (see: infinite recursion bug in v0.5.0).
-  const jqWrapperDir = resolve(tmpdir(), "nexus-messaging-bin");
-  const jqWrapperPath = resolve(jqWrapperDir, "jq");
-  const expectedContent = `#!/bin/sh\nexec "${jqBundled}" "$@"\n`;
-
+  // Private per-runtime wrapper directory under the OS temp dir: mkdtemp makes
+  // the path unpredictable and fresh for every wrapper creation, so no other
+  // runtime instance — a CLI process resolving an ephemeral capture of this
+  // plugin, or a second runtime created in this same process (a plugin reload)
+  // — can write to this runtime's wrapper, and stale or recursive wrappers from
+  // older plugin versions cannot pre-exist inside it.
+  // /tmp is always writable, even when the plugin dir is mounted read-only.
+  // The wrapper is created LAZILY on the first CLI invocation: a process that
+  // loads the plugin without issuing CLI children (an `openclaw nexus-messaging`
+  // CLI registration that only reads persisted health) never allocates a
+  // wrapper directory, and a stopped-then-restarted service gets a fresh
+  // wrapper after disposal instead of inheriting a deleted PATH entry.
   const useBundledJq = platform() === "linux" && existsSync(jqBundled);
-  if (useBundledJq) {
+  let jqWrapperDir = "";
+  let cachedEnv: NodeJS.ProcessEnv | null = null;
+
+  function createWrapperDir(): string {
+    let dir = "";
     try {
-      // Always write — ensures stale wrappers from older versions are replaced
-      let needsWrite = true;
-      if (existsSync(jqWrapperPath)) {
-        try {
-          const current = readFileSync(jqWrapperPath, "utf-8");
-          if (current === expectedContent) needsWrite = false;
-        } catch {
-          // can't read → overwrite
-        }
-      }
-      if (needsWrite) {
-        mkdirSync(jqWrapperDir, { recursive: true });
-        writeFileSync(jqWrapperPath, expectedContent, { mode: 0o755 });
-      }
+      dir = mkdtempSync(join(tmpdir(), "nexus-messaging-bin-"));
+      // Deterministic content; the exec target is shell-quoted so a plugin
+      // directory path containing quote/whitespace characters cannot inject
+      // shell syntax and still resolves to the right binary.
+      writeFileSync(join(dir, "jq"), `#!/bin/sh\nexec ${shellQuotePosix(jqBundled)} "$@"\n`, { mode: 0o755 });
+      return dir;
     } catch {
-      // best-effort — if /tmp is somehow not writable, jq must be in system PATH
+      // Clean up this runtime's own half-written directory — never another
+      // runtime's — and fall back to the system jq.
+      if (dir) {
+        try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort */ }
+      }
+      return "";
     }
   }
 
-  // Gate on useBundledJq too: a stale wrapper from an older run must not shadow the system jq.
-  const extraPath = useBundledJq && existsSync(jqWrapperDir) ? jqWrapperDir : "";
-  const sharedEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    NEXUS_URL: config.url,
-    ...(extraPath ? { PATH: `${extraPath}:${process.env.PATH ?? ""}` } : {}),
-  };
+  function cliEnv(): NodeJS.ProcessEnv {
+    if (cachedEnv) return cachedEnv;
+    // Only set when the wrapper was written (which requires useBundledJq), so a
+    // stale wrapper from another runtime can never shadow the system jq.
+    let extraPath = "";
+    if (useBundledJq) {
+      jqWrapperDir = createWrapperDir();
+      extraPath = jqWrapperDir;
+    }
+    cachedEnv = {
+      ...process.env,
+      NEXUS_URL: config.url,
+      ...(extraPath ? { PATH: `${extraPath}:${process.env.PATH ?? ""}` } : {}),
+    };
+    return cachedEnv;
+  }
+
+  // In-flight CLI child processes of THIS runtime: disposal waits for them to
+  // settle before removing the wrapper directory, so a running `nexus.sh`
+  // child never loses its PATH entry mid-execution.
+  const inFlightChildren = new Set<Promise<unknown>>();
+
+  async function dispose(): Promise<void> {
+    while (inFlightChildren.size > 0) {
+      await Promise.allSettled([...inFlightChildren]);
+    }
+    const dir = jqWrapperDir;
+    jqWrapperDir = "";
+    cachedEnv = null;
+    if (dir) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // best-effort — OS temp reaping applies
+      }
+    }
+  }
 
   const knownStrict = new Set<string>();
   const knownProofs = new Set<string>();
@@ -347,9 +417,139 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
   }
   const isVerified = (sessionId: string) => strictBinding(sessionId).strict;
 
+  // The plugin's poll passes no --agent-id, so nexus.sh resolves the identity
+  // itself: a non-strict poll reads the locally persisted active identity
+  // (~/.config/messaging/sessions/<sid>/agent); a strict poll uses the single
+  // identity record selected for the bound server (preferring the locally
+  // active agent when the policy file exists). The checkpoint binding must
+  // carry that same identity — config.agentName alone is not the binding, and
+  // the identity is never treated as authorization (strict mismatch rules and
+  // proof checks stay in strictBinding/execCli).
+  function readTrimmed(file: string): string | null {
+    try {
+      if (!existsSync(file)) return null;
+      const value = readFileSync(file, "utf8").trim();
+      return value === "" ? null : value;
+    } catch {
+      return null;
+    }
+  }
+
+  function readActiveStrictState(sessionId: string): { activeAgent: string | null; activeServer: string | null; activePolicy: boolean } {
+    const activeDir = resolve(homedir(), ".config", "messaging", "sessions", sessionId);
+    let activePolicy = false;
+    try {
+      const policyFile = resolve(activeDir, "policy");
+      activePolicy = existsSync(policyFile) && readFileSync(policyFile, "utf8").trim() === "verifiedOnly";
+    } catch {
+      activePolicy = false;
+    }
+    const activeAgent = readTrimmed(resolve(activeDir, "agent"));
+    const rawServer = readTrimmed(resolve(activeDir, "server"));
+    return { activeAgent, activeServer: rawServer === null ? null : normalize(rawServer), activePolicy };
+  }
+
+  function readIdentityRecords(sessionId: string): Array<{ agentId: string; serverUrl: string }> {
+    const root = resolve(homedir(), ".config", "messaging");
+    const identities = resolve(root, "identities");
+    const records: Array<{ agentId: string; serverUrl: string }> = [];
+    if (!existsSync(identities) || !/^[a-f0-9]{48}$/i.test(sessionId)) return records;
+    for (const hash of readdirSync(identities)) {
+      const dir = resolve(identities, hash, sessionId);
+      if (!existsSync(dir)) continue;
+      for (const file of readdirSync(dir)) {
+        if (!file.endsWith(".json")) continue;
+        const agentId = file.slice(0, -5);
+        if (!/^[a-zA-Z0-9._-]{1,128}$/.test(agentId) || agentId === "." || agentId === "..") continue;
+        let record: any;
+        try {
+          record = JSON.parse(readFileSync(resolve(dir, file), "utf8"));
+        } catch {
+          continue;
+        }
+        if (record?.v === 1 && record.verifiedOnly === true && record.sessionId === sessionId
+          && typeof record.agentId === "string" && record.agentId === agentId
+          && typeof record.serverUrl === "string" && typeof record.sessionKey === "string"
+          && /^[a-f0-9]{64}$/.test(record.sessionKey)) {
+          records.push({ agentId, serverUrl: normalize(record.serverUrl) });
+        }
+      }
+    }
+    return records;
+  }
+
+  function hasPolicyRecords(sessionId: string): boolean {
+    const root = resolve(homedir(), ".config", "messaging");
+    const policies = resolve(root, "policies");
+    if (!existsSync(policies) || !/^[a-f0-9]{48}$/i.test(sessionId)) return false;
+    for (const hash of readdirSync(policies)) {
+      if (!/^[a-f0-9]{64}$/.test(hash)) continue;
+      const file = resolve(policies, hash, `${sessionId}.json`);
+      if (!existsSync(file)) continue;
+      try {
+        const record = JSON.parse(readFileSync(file, "utf8"));
+        if (record?.v === 1 && record.verifiedOnly === true && record.sessionId === sessionId
+          && typeof record.serverUrl === "string" && normalize(record.serverUrl) === record.serverUrl) return true;
+      } catch {
+        // An unreadable policy record cannot supply routing evidence here; the
+        // CLI's own policy scan stays authoritative for actual requests.
+      }
+    }
+    return false;
+  }
+
+  // The identity the CLI poll would route as for this session under the given
+  // resolved server, or null when the CLI itself could not resolve one (the
+  // poll would fail: missing agent-id, ambiguous binding, missing proof).
+  function resolvePollAgentId(sessionId: string, server: string): string | null {
+    const active = readActiveStrictState(sessionId);
+    const records = readIdentityRecords(sessionId);
+    const strictEvidence = records.length > 0 || active.activePolicy || hasPolicyRecords(sessionId);
+    if (!strictEvidence) {
+      // Non-strict: the CLI reads the locally persisted active identity file.
+      return active.activeAgent;
+    }
+    // Strict routing: select identity records for the resolved server,
+    // preferring the locally active agent (the CLI seeds its agent filter from
+    // the active agent when the policy file exists). The poll requires exactly
+    // one selected record; anything else fails on the CLI side too.
+    const agentFilter = active.activePolicy ? active.activeAgent : "";
+    const selected = records.filter(
+      (r) => r.serverUrl === server && (agentFilter === null || agentFilter === "" || r.agentId === agentFilter),
+    );
+    if (selected.length === 1) return selected[0]!.agentId;
+    return null;
+  }
+
+  // Effective poll binding for the delivery checkpoint: the same strict
+  // routing/identity resolution the CLI call path uses. For strict sessions
+  // with a retained server, the retained (normalized) server overrides
+  // config.url; a configured session whose configured URL conflicts with that
+  // retained server fails exactly like the CLI poll would (fail-closed before
+  // any poll is issued). Non-strict sessions bind to the normalized config URL.
+  // The identity is the one the CLI poll actually routes as (not
+  // config.agentName); when it cannot be resolved, the binding fails closed.
+  function resolveEffectiveBinding(sessionId: string): EffectiveBinding {
+    const binding = strictBinding(sessionId);
+    if (binding.strict && binding.server && config.sessions.some((s) => s.id === sessionId) && normalize(config.url) !== binding.server) {
+      throw new RuntimeError("server-binding-mismatch", "Configured destination differs from the original strict server", { sessionId });
+    }
+    const server = binding.server ?? normalize(config.url);
+    const agentId = resolvePollAgentId(sessionId, server);
+    if (agentId === null) {
+      throw new RuntimeError(
+        "cli-error",
+        `The effective poll identity for session ${sessionId} cannot be resolved from local state (the CLI poll would fail: no persisted active agent or unambiguous strict identity for server ${server})`,
+        { sessionId },
+      );
+    }
+    return { server, agentId };
+  }
+
   async function execCli(
     args: string[],
-    sessionId?: string
+    sessionId?: string,
+    pinnedServer?: string
   ): Promise<string> {
     const binding = sessionId ? strictBinding(sessionId) : { strict: false, server: undefined };
     if (sessionId && !binding.strict && ["renew", "delete-session"].includes(args[0]!) && /^[a-f0-9]{48}$/i.test(sessionId)) {
@@ -363,20 +563,46 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
       }
     }
     if (binding.strict && binding.server && args[0] !== "delete-session") {
+      // Configured strict destination protection applies to every strict
+      // call, pinned and unpinned alike: a session configured in this plugin
+      // polls only its configured destination, and pinning must never
+      // bypass that guard.
       if (config.sessions.some(s => s.id === sessionId) && normalize(config.url) !== binding.server) {
         throw new RuntimeError("server-binding-mismatch", "Configured destination differs from the original strict server", { sessionId });
       }
-      args = [...args];
-      const urlIndex = args.indexOf("--url");
-      if (urlIndex >= 0) args[urlIndex + 1] = binding.server;
+      if (pinnedServer !== undefined) {
+        // A pinned poll must hit exactly the server its checkpoint tuple was
+        // resolved for: a strict binding that changed since that resolution
+        // fails closed here instead of being silently re-routed to the new
+        // server. The CLI's own strict routing and proof requirements stay
+        // fully in force for the pinned identity.
+        if (binding.server !== normalize(pinnedServer)) {
+          throw new RuntimeError(
+            "server-binding-mismatch",
+            `The strict session binding changed after the delivery checkpoint was resolved (pinned ${normalize(pinnedServer)}, now ${binding.server})`,
+            { sessionId },
+          );
+        }
+      } else {
+        args = [...args];
+        const urlIndex = args.indexOf("--url");
+        if (urlIndex >= 0) args[urlIndex + 1] = binding.server;
+      }
     }
     try {
-      const { stdout } = await execFileAsync(config.cliPath, args, {
+      const child = execFileAsync(config.cliPath, args, {
         timeout: timeoutMs,
         maxBuffer: MAX_BUFFER,
-        env: sharedEnv,
+        env: cliEnv(),
       });
-      return (stdout ?? "").trim();
+      inFlightChildren.add(child);
+      let stdout: string;
+      try {
+        stdout = (await child).stdout ?? "";
+      } finally {
+        inFlightChildren.delete(child);
+      }
+      return stdout.trim();
     } catch (err: unknown) {
       const error = err as NodeJS.ErrnoException & {
         stderr?: string;
@@ -416,6 +642,8 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
 
   return {
     isVerified,
+    resolveEffectiveBinding,
+    dispose,
     async join(sessionId: string): Promise<JoinResult> {
       try {
         const raw = await execCli(
@@ -463,12 +691,23 @@ export function createRuntime(config: NexusMessagingConfig): Runtime {
       }
     },
 
-    async poll(sessionId: string, after?: string): Promise<PollResult> {
-      const args = ["poll", sessionId, "--url", config.url];
+    async poll(sessionId: string, after?: string, pin?: EffectiveBinding): Promise<PollResult> {
+      // A pinned (automatic delivery) poll launches with exactly the loaded
+      // checkpoint tuple's server and identity as explicit CLI flags: the
+      // child never re-resolves the effective identity from local state, so
+      // state rewritten while the load, the launch, or the child is in flight
+      // cannot change which identity/server this poll routes as. Explicit
+      // (unpinned) reads keep their existing semantics.
+      const args = ["poll", sessionId];
+      if (pin !== undefined) {
+        args.push("--url", pin.server, "--agent-id", pin.agentId);
+      } else {
+        args.push("--url", config.url);
+      }
       if (after !== undefined) {
         args.push("--after", after);
       }
-      const raw = await execCli(args, sessionId);
+      const raw = await execCli(args, sessionId, pin?.server);
       return parseJson<PollResult>(raw, sessionId);
     },
 
