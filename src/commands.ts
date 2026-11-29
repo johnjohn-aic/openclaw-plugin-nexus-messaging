@@ -195,7 +195,7 @@ async function handleLeave(
     return { text: result.ok ? `✅ Left session ${display}` : `⚠️ Left session ${display} (stopped polling, but server leave failed)` };
   } catch (err: unknown) {
     return { text: strict ? `❌ ${formatError(err)}; participation retained` : `⚠️ Left session ${display} (stopped polling, server: ${formatError(err)})` };
-  } finally { resume?.(); }
+  } finally { await resume?.(); }
 }
 
 async function handlePoll(
@@ -207,11 +207,23 @@ async function handlePoll(
   try {
     const result = await serviceLoop.forcePoll(sessionId);
     const target = sessionId ? `session ${raw}` : "all sessions";
-    if (result.messagesReceived === 0) {
+    // messagesReceived counts FETCHED messages. Fresh polls that fetched
+    // nothing stay quiet (even when they commit a no-op cursor advance);
+    // anything else is surfaced truthfully — a held-batch retry that newly
+    // admits (0 fetched, N admitted), a save-only commit, a blocked consumer,
+    // or a failure never collapses into "no new messages".
+    const quiet = result.messagesReceived === 0
+      && result.messagesEnqueued === 0
+      && result.results.every((r) => r.skipped || (r.polled && !r.error && !r.held && !r.blocked));
+    if (quiet) {
       return { text: `📭 No new messages in ${target}` };
     }
+    const failures = result.results.filter((r) => r.error);
+    const failureNote = failures.length > 0
+      ? `\n⚠️ ${failures.length} delivery failure(s): ${failures.map((f) => `${f.sessionId.slice(0, 8)} (${f.held ? "batch held, will retry" : f.blocked ? "blocked" : "error"})`).join("; ")}`
+      : "";
     return {
-      text: `📬 ${result.messagesReceived} new message(s) from ${result.polled.length} session(s)`,
+      text: `📬 ${result.messagesReceived} new message(s) from ${result.polled.length} session(s) (${result.messagesEnqueued} admitted, ${result.committed.length} committed; processing unknown)${failureNote}`,
     };
   } catch (err: unknown) {
     return { text: `❌ ${formatError(err)}` };

@@ -1,8 +1,13 @@
 {
   "name": "nexus-messaging-openclaw-plugin",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "NexusMessaging plugin for OpenClaw — agent-to-agent messaging",
   "type": "module",
   "main": "index.ts",
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
   "private": true
 }

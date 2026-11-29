@@ -188,7 +188,7 @@ export function registerTools(
         } catch (err: unknown) {
           if (strict) return mcpError(err, true);
           return mcpOk({ sessionId, polling: false, serverLeave: "failed (session may be expired)" });
-        } finally { resume?.(); }
+        } finally { await resume?.(); }
       },
     },
     { optional: true },
@@ -226,7 +226,7 @@ export function registerTools(
           return mcpOk(result);
         } catch (err: unknown) {
           return mcpError(err, true);
-        } finally { resume(); }
+        } finally { await resume(); }
       },
     },
     { optional: true },
@@ -256,7 +256,7 @@ export function registerTools(
   api.registerTool(
     {
       name: "nexus_force_poll",
-      description: "Check for new messages right now, without waiting for the next automatic poll cycle. Use when you expect a reply and want it immediately. If no sessionId is given, checks all sessions at once.",
+      description: "Check for new messages right now, without waiting for the next automatic poll cycle. Use when you expect a reply and want it immediately. If no sessionId is given, checks all sessions at once. In the result, messagesReceived counts FETCHED messages; messagesEnqueued counts admitted (enqueued) messages and committed lists sessions whose delivery checkpoint advanced — none of these mean the agent has processed them.",
       parameters: {
         type: "object",
         properties: {
